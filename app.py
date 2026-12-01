@@ -97,14 +97,14 @@ def conectar_supabase():
         st.stop()
 
 
-def traer_todo(client, tabla, columnas="*"):
+def traer_todo(client, tabla, columnas="*", orden=("id",)):
     """Supabase corta en 'Max rows' filas por consulta: se pide por páginas."""
     filas, desde = [], 0
     while True:
-        resp = (
-            client.table(tabla).select(columnas)
-            .order("id").range(desde, desde + 999).execute()
-        )
+        consulta = client.table(tabla).select(columnas)
+        for col in orden:
+            consulta = consulta.order(col)
+        resp = consulta.range(desde, desde + 999).execute()
         if not resp.data:
             return filas
         filas.extend(resp.data)
@@ -158,6 +158,68 @@ def normalizar_telefono(raw):
     if not dig:
         return "", False
     return f"549{dig}", len(dig) == 10
+
+
+FACTOR_CONSUMO_ALTO = 3     # avisa si el consumo supera 3 veces el promedio del vecino
+
+
+def armar_base_planilla(socios, df_lecturas):
+    """Una fila por vecino con su última lectura y su consumo promedio
+    (últimas 6 lecturas), lista para completar la columna 'Actual'."""
+    filas = []
+    for s in socios:
+        hist = df_lecturas[df_lecturas["socio"] == s] if not df_lecturas.empty else df_lecturas
+        if hist is not None and not hist.empty:
+            ult = hist.iloc[-1]
+            filas.append({"Vecino": s, "Última lectura": ult["Fecha"].strftime("%d/%m/%Y"),
+                          "Anterior": float(ult["lectura_act"]), "Actual": None,
+                          "Promedio": float(hist["consumo"].tail(6).mean())})
+        else:
+            filas.append({"Vecino": s, "Última lectura": "—", "Anterior": None,
+                          "Actual": None, "Promedio": None})
+    df = pd.DataFrame(filas, columns=["Vecino", "Última lectura", "Anterior", "Actual", "Promedio"])
+    for c in ("Anterior", "Actual", "Promedio"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+    return df
+
+
+def evaluar_planilla_luz(editado, fecha, precio):
+    """Calcula consumo e importe de cada fila completada y la clasifica:
+    'ok', 'aviso' (se guarda sólo si se confirma), 'error' (no se guarda) o
+    'vacio' (no se cargó lectura)."""
+    res = []
+    for _, r in editado.iterrows():
+        fila = {"Vecino": r["Vecino"], "Anterior": r["Anterior"], "Actual": r["Actual"],
+                "Consumo": None, "A pagar": None, "Estado": "", "nivel": "vacio"}
+        if pd.isna(r["Actual"]):
+            res.append(fila)
+            continue
+        if pd.isna(r["Anterior"]):
+            fila.update(Estado="❌ Falta la lectura anterior (primera vez de este vecino)", nivel="error")
+            res.append(fila)
+            continue
+        cons = int(r["Actual"]) - int(r["Anterior"])
+        fila["Consumo"] = cons
+        if cons < 0:
+            fila.update(Estado="❌ La actual es menor que la anterior", nivel="error")
+        elif cons == 0:
+            fila.update(Estado="❌ Consumo 0: si es correcto, dejá la fila vacía", nivel="error")
+        else:
+            fila["A pagar"] = round(cons * precio, 2)
+            avisos = []
+            if r["Última lectura"] not in ("—", None):
+                f_ult = datetime.strptime(r["Última lectura"], "%d/%m/%Y")
+                if f_ult.year == fecha.year and f_ult.month == fecha.month:
+                    avisos.append(f"ya tiene lectura este mes ({r['Última lectura']})")
+            prom = r.get("Promedio")
+            if pd.notna(prom) and prom > 0 and cons > FACTOR_CONSUMO_ALTO * prom:
+                avisos.append(f"consumo muy alto (promedio {prom:.0f} kWh)")
+            if avisos:
+                fila.update(Estado="⚠️ " + "; ".join(avisos), nivel="aviso")
+            else:
+                fila.update(Estado="✅ OK", nivel="ok")
+        res.append(fila)
+    return pd.DataFrame(res)
 
 
 def limite_cierre(df_cierres):
@@ -243,17 +305,36 @@ def obtener_lista_socios():
     return df["Nombre"].tolist(), df
 
 
-def registrar(op, movs, lectura=None):
-    """Guarda una operación con todos sus movimientos en una sola transacción.
-    Devuelve {'id', 'recibo_nro'} o None si falló (y muestra el motivo)."""
+@st.cache_data(ttl=60)
+def cargar_lecturas():
+    client = conectar_supabase()
+    df = pd.DataFrame(traer_todo(client, "lecturas", orden=("fecha", "socio")))
+    if df.empty:
+        return pd.DataFrame(columns=["socio", "Fecha", "lectura_act", "consumo"])
+    df["Fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
+    df["lectura_act"] = pd.to_numeric(df["lectura_act"], errors="coerce")
+    df["consumo"] = pd.to_numeric(df["consumo"], errors="coerce")
+    return df.dropna(subset=["Fecha"]).sort_values("Fecha", kind="stable")
+
+
+def registrar_sin_mostrar(op, movs, lectura=None):
+    """Como registrar(), pero devuelve (resultado, error) sin mostrar nada."""
     client = conectar_supabase()
     try:
         r = client.rpc("registrar_operacion", {"p_op": op, "p_movs": movs, "p_lectura": lectura}).execute()
         st.cache_data.clear()
-        return r.data
+        return r.data, None
     except Exception as e:
-        st.error(f"❌ No se guardó nada: {texto_error(e)}")
-        return None
+        return None, texto_error(e)
+
+
+def registrar(op, movs, lectura=None):
+    """Guarda una operación con todos sus movimientos en una sola transacción.
+    Devuelve {'id', 'recibo_nro'} o None si falló (y muestra el motivo)."""
+    res, err = registrar_sin_mostrar(op, movs, lectura)
+    if err:
+        st.error(f"❌ No se guardó nada: {err}")
+    return res
 
 
 def anular_operacion(op_id):
@@ -648,51 +729,123 @@ elif menu == "2. ⚡ Luz":
     st.header("Carga de Luz")
     st.info(f"Precio del kWh actual: **${PRECIO_KWH}** (Configurado en Menú 8)")
 
-    fecha_luz = st.date_input("Fecha de Registro", ahora())
-    socio = st.selectbox("Vecino", lista_nombres)
+    tab_planilla, tab_uno = st.tabs(["📋 Planilla del mes (todos)", "👤 Un vecino"])
 
-    ant_guardada, fecha_ultima = obtener_ultima_lectura(socio)
-    if fecha_ultima is not None:
-        st.caption(f"Última lectura de {socio}: {ant_guardada} kWh ({fecha_ultima.strftime('%d/%m/%Y')})")
-    else:
-        st.caption(f"{socio} no tiene lecturas anteriores: cargá la anterior a mano.")
+    with tab_planilla:
+        st.caption("Completá la columna **Actual** de los medidores que leíste; las filas vacías se ignoran. "
+                   "Abajo ves el consumo y el importe de cada uno antes de guardar.")
+        fecha_pl = st.date_input("Fecha de las lecturas", ahora(), key="fecha_planilla")
+        base = armar_base_planilla(lista_nombres, cargar_lecturas())
+        version = st.session_state.get("planilla_version", 0)
+        editado = st.data_editor(
+            base, key=f"planilla_luz_{version}", hide_index=True, width="stretch",
+            disabled=["Vecino", "Última lectura", "Promedio"],
+            column_config={
+                "Anterior": st.column_config.NumberColumn(min_value=0, step=1, format="%d",
+                                                          help="Se trae sola. Sólo se edita la primera vez de un vecino."),
+                "Actual": st.column_config.NumberColumn(min_value=0, step=1, format="%d",
+                                                        help="Lo que marca hoy el medidor."),
+                "Promedio": st.column_config.NumberColumn("Prom. kWh", format="%.0f",
+                                                          help="Consumo promedio de las últimas 6 lecturas."),
+            },
+        )
 
-    c1, c2 = st.columns(2)
-    ant = c1.number_input("Anterior", min_value=0, value=ant_guardada, step=1, key=f"luz_ant_{socio}")
-    act = c2.number_input("Actual", min_value=0, value=ant_guardada, step=1, key=f"luz_act_{socio}")
-    pr = PRECIO_KWH
-    cons = act - ant
-    tot = round(cons * pr, 2)
-    c1, c2 = st.columns(2)
-    c1.metric("Consumo", f"{cons} kWh")
-    c2.metric("A Pagar", f"${tot:,.2f}")
-
-    misma_lectura_mes = (
-        fecha_ultima is not None
-        and fecha_ultima.year == fecha_luz.year and fecha_ultima.month == fecha_luz.month
-    )
-    confirmar_repetida = True
-    if misma_lectura_mes:
-        st.warning(f"⚠️ {socio} ya tiene una lectura cargada este mes ({fecha_ultima.strftime('%d/%m/%Y')}).")
-        confirmar_repetida = st.checkbox("Sí, quiero cargar otra lectura este mes")
-
-    if st.button("💾 Guardar Luz"):
-        if cons < 0:
-            st.error("❌ La lectura actual es menor que la anterior. Revisá los números.")
-        elif cons == 0:
-            st.error("❌ El consumo da 0. Si es correcto no hace falta cargar nada.")
-        elif not confirmar_repetida:
-            st.error("❌ Confirmá que querés cargar una segunda lectura este mes.")
+        ev = evaluar_planilla_luz(editado, fecha_pl, PRECIO_KWH)
+        cargadas = ev[ev["nivel"] != "vacio"]
+        if cargadas.empty:
+            st.caption("Todavía no completaste ninguna lectura.")
         else:
-            hoy = fecha_luz.strftime("%Y-%m-%d")
-            concepto = f"Luz {cons}kw"
-            op = operacion(hoy, "luz", concepto, tot, socio=socio)
-            lectura = {"socio": socio, "lectura_ant": ant, "lectura_act": act,
-                       "consumo": cons, "precio_kwh": pr, "total": tot}
-            if registrar(op, [mov("Egreso", "Luz", socio, concepto, tot)], lectura):
-                for k in (f"luz_ant_{socio}", f"luz_act_{socio}"):
-                    st.session_state.pop(k, None)
-                flash(f"✅ Luz de {socio} cargada con fecha {hoy}: {cons} kWh, ${tot:,.2f}.")
+            ok = cargadas[cargadas["nivel"] == "ok"]
+            avisos = cargadas[cargadas["nivel"] == "aviso"]
+            errores = cargadas[cargadas["nivel"] == "error"]
+
+            st.dataframe(
+                cargadas[["Vecino", "Anterior", "Actual", "Consumo", "A pagar", "Estado"]],
+                hide_index=True, width="stretch",
+                column_config={"A pagar": st.column_config.NumberColumn(format="$%.2f"),
+                               "Anterior": st.column_config.NumberColumn(format="%d"),
+                               "Actual": st.column_config.NumberColumn(format="%d")},
+            )
+            if not errores.empty:
+                st.error(f"❌ {len(errores)} filas con error no se van a guardar. Corregilas arriba.")
+            incluir_avisos = False
+            if not avisos.empty:
+                incluir_avisos = st.checkbox(f"Revisé las {len(avisos)} filas con ⚠️ y quiero guardarlas igual")
+
+            a_guardar = pd.concat([ok, avisos]) if incluir_avisos else ok
+            total = a_guardar["A pagar"].sum() if not a_guardar.empty else 0
+            if st.button(f"💾 Guardar {len(a_guardar)} lecturas (${total:,.2f})",
+                         type="primary", disabled=a_guardar.empty):
+                hoy = fecha_pl.strftime("%Y-%m-%d")
+                barra = st.progress(0.0)
+                fallidas = []
+                for i, (_, r) in enumerate(a_guardar.iterrows()):
+                    cons, tot = int(r["Consumo"]), float(r["A pagar"])
+                    concepto = f"Luz {cons}kw"
+                    lectura = {"socio": r["Vecino"], "lectura_ant": int(r["Anterior"]), "lectura_act": int(r["Actual"]),
+                               "consumo": cons, "precio_kwh": PRECIO_KWH, "total": tot}
+                    _, err = registrar_sin_mostrar(
+                        operacion(hoy, "luz", concepto, tot, socio=r["Vecino"]),
+                        [mov("Egreso", "Luz", r["Vecino"], concepto, tot)], lectura)
+                    if err:
+                        fallidas.append(f"{r['Vecino']}: {err}")
+                    barra.progress((i + 1) / len(a_guardar))
+
+                guardadas = len(a_guardar) - len(fallidas)
+                if fallidas:
+                    # no se recarga la página para que se vean los errores; las que sí se
+                    # guardaron quedan como "consumo 0" en la planilla y no se repiten
+                    st.error(f"Se guardaron {guardadas} y fallaron {len(fallidas)}:\n\n- " + "\n- ".join(fallidas))
+                else:
+                    st.session_state["planilla_version"] = version + 1   # vacía la planilla
+                    flash(f"✅ {guardadas} lecturas de luz guardadas por ${total:,.2f} en total.")
+
+    with tab_uno:
+        fecha_luz = st.date_input("Fecha de Registro", ahora())
+        socio = st.selectbox("Vecino", lista_nombres)
+
+        ant_guardada, fecha_ultima = obtener_ultima_lectura(socio)
+        if fecha_ultima is not None:
+            st.caption(f"Última lectura de {socio}: {ant_guardada} kWh ({fecha_ultima.strftime('%d/%m/%Y')})")
+        else:
+            st.caption(f"{socio} no tiene lecturas anteriores: cargá la anterior a mano.")
+
+        c1, c2 = st.columns(2)
+        ant = c1.number_input("Anterior", min_value=0, value=ant_guardada, step=1, key=f"luz_ant_{socio}")
+        act = c2.number_input("Actual", min_value=0, value=ant_guardada, step=1, key=f"luz_act_{socio}")
+        pr = PRECIO_KWH
+        cons = act - ant
+        tot = round(cons * pr, 2)
+        c1, c2 = st.columns(2)
+        c1.metric("Consumo", f"{cons} kWh")
+        c2.metric("A Pagar", f"${tot:,.2f}")
+
+        misma_lectura_mes = (
+            fecha_ultima is not None
+            and fecha_ultima.year == fecha_luz.year and fecha_ultima.month == fecha_luz.month
+        )
+        confirmar_repetida = True
+        if misma_lectura_mes:
+            st.warning(f"⚠️ {socio} ya tiene una lectura cargada este mes ({fecha_ultima.strftime('%d/%m/%Y')}).")
+            confirmar_repetida = st.checkbox("Sí, quiero cargar otra lectura este mes")
+
+        if st.button("💾 Guardar Luz"):
+            if cons < 0:
+                st.error("❌ La lectura actual es menor que la anterior. Revisá los números.")
+            elif cons == 0:
+                st.error("❌ El consumo da 0. Si es correcto no hace falta cargar nada.")
+            elif not confirmar_repetida:
+                st.error("❌ Confirmá que querés cargar una segunda lectura este mes.")
+            else:
+                hoy = fecha_luz.strftime("%Y-%m-%d")
+                concepto = f"Luz {cons}kw"
+                op = operacion(hoy, "luz", concepto, tot, socio=socio)
+                lectura = {"socio": socio, "lectura_ant": ant, "lectura_act": act,
+                           "consumo": cons, "precio_kwh": pr, "total": tot}
+                if registrar(op, [mov("Egreso", "Luz", socio, concepto, tot)], lectura):
+                    for k in (f"luz_ant_{socio}", f"luz_act_{socio}"):
+                        st.session_state.pop(k, None)
+                    flash(f"✅ Luz de {socio} cargada con fecha {hoy}: {cons} kWh, ${tot:,.2f}.")
 
 # --- MÓDULO 3: INTERESES ---
 elif menu == "3. 📈 Cálculo Intereses":
@@ -863,7 +1016,7 @@ elif menu == "5. 🔍 Cuentas":
         c2.metric("Movimientos Mes", f"${ing - egr:,.2f}")
         c3.metric("Saldo Cierre", f"${sal_fin:,.2f}", delta_color="normal" if sal_fin >= 0 else "inverse")
         st.dataframe(df_mes[["Fecha", "Concepto", "Tipo", "Monto", "operacion_id"]].rename(columns={"operacion_id": "Op."}),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
     else:
         st.info("Todavía no hay movimientos cargados.")
 
@@ -1028,7 +1181,7 @@ elif menu == "9. 🛠️ Corregir/Anular":
             c2.write(f"**Fecha:** {op_sel['Fecha'].strftime('%d/%m/%Y')}")
             c3.write(f"**Caja:** {'entra' if op_sel['caja'] > 0 else 'sale' if op_sel['caja'] < 0 else 'no afecta'}")
             st.dataframe(movs_op[["id", "Socio", "Categoria", "Concepto", "Tipo", "Monto"]],
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
 
             if op_sel["tipo"] == "cobro" and pd.notna(op_sel["recibo_nro"]):
                 if st.button(f"🧾 Reimprimir recibo Nº {int(op_sel['recibo_nro']):06d}"):

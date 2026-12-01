@@ -1,0 +1,29 @@
+name: Mantener la app despierta
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"     # cada 6 horas (hora UTC)
+  workflow_dispatch:            # botón "Run workflow" para probarlo a mano
+
+jobs:
+  visitar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar navegador
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visitar las apps
+        env:
+          APP_URLS: ${{ vars.APP_URLS }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python scripts/mantener_despierta.py

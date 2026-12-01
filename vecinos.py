@@ -19,9 +19,16 @@ def conectar_supabase():
 def cargar_datos():
     client = conectar_supabase()
     
-    # Cargamos Movimientos
-    resp_mov = client.table("movimientos").select("*").limit(100000).execute()
-    df = pd.DataFrame(resp_mov.data)
+    # Cargamos Movimientos. Supabase devuelve como máximo 1000 filas por
+    # consulta, así que se piden por páginas (si no, los saldos salen mal).
+    filas, desde = [], 0
+    while True:
+        resp_mov = client.table("movimientos").select("*").order("id").range(desde, desde + 999).execute()
+        if not resp_mov.data:
+            break
+        filas.extend(resp_mov.data)
+        desde += len(resp_mov.data)
+    df = pd.DataFrame(filas)
     
     if not df.empty:
         df["Fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
@@ -108,7 +115,7 @@ if not df.empty and vecino:
         
         st.dataframe(
             df_mostrar, 
-            use_container_width=True,
+            width="stretch",
             hide_index=True
         )
 
