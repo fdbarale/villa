@@ -4,7 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_DOWN
 import re
-import urllib.parse
+import urllib.parsea
 from fpdf import FPDF
 import os
 from supabase import create_client
