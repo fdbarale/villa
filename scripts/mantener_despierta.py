@@ -36,12 +36,14 @@ def app_cargada(page, espera_ms):
     return False
 
 
-def visitar(browser, url):
+def visitar(browser, url, nombre):
+    """'nombre' es lo que se imprime: el repo es público y los logs de Actions
+    también, así que no se muestra la dirección de las apps."""
     page = browser.new_page()
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=90_000)
     except Exception as e:
-        print(f"FALLA {url} (no abre: {str(e).splitlines()[0]})")
+        print(f"FALLA {nombre} (no abre: {type(e).__name__})")
         page.close()
         return False
     estado = "despierta"
@@ -55,7 +57,7 @@ def visitar(browser, url):
     ok = app_cargada(page, 180_000 if estado != "despierta" else 60_000)
     page.wait_for_timeout(5_000)   # que la sesión quede registrada como visita
     page.close()
-    print(f"{'OK  ' if ok else 'FALLA'} {url} ({estado})")
+    print(f"{'OK  ' if ok else 'FALLA'} {nombre} ({estado})")
     return ok
 
 
@@ -72,7 +74,7 @@ def ping_supabase():
             print(f"OK   Supabase ({r.status})")
             return True
     except Exception as e:
-        print(f"FALLA Supabase: {e}")
+        print(f"FALLA Supabase: {type(e).__name__}")
         return False
 
 
@@ -83,7 +85,7 @@ def main():
         return 1
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        resultados = [visitar(browser, u) for u in urls]
+        resultados = [visitar(browser, u, f"app {i}") for i, u in enumerate(urls, 1)]
         browser.close()
     resultados.append(ping_supabase())
     # Si algo falla, el workflow queda en rojo y GitHub te manda un mail.

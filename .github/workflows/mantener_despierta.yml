@@ -23,7 +23,7 @@ jobs:
 
       - name: Visitar las apps
         env:
-          APP_URLS: ${{ vars.APP_URLS }}
+          APP_URLS: ${{ secrets.APP_URLS }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python scripts/mantener_despierta.py
