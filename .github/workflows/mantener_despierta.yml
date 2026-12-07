@@ -2,7 +2,7 @@ name: Mantener la app despierta
 
 on:
   schedule:
-    - cron: "17 */6 * * *"     # cada 6 horas (hora UTC)
+    - cron: "17 */2 * * *"     # cada 2 horas (GitHub saltea algunas cuando está cargado)
   workflow_dispatch:            # botón "Run workflow" para probarlo a mano
 
 jobs:
