@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_DOWN
 import re
+from functools import partial
 import urllib.parse
 from fpdf import FPDF
 import os
@@ -348,6 +349,18 @@ def anular_operacion(op_id):
         return None
 
 
+def cambiar_fecha_operacion(op_id, nueva_fecha):
+    client = conectar_supabase()
+    try:
+        client.rpc("cambiar_fecha_operacion",
+                   {"p_op": int(op_id), "p_fecha": nueva_fecha.strftime("%Y-%m-%d")}).execute()
+        st.cache_data.clear()
+        return True
+    except Exception as e:
+        st.error(f"❌ {texto_error(e)}")
+        return False
+
+
 def eliminar_operacion(op_id):
     client = conectar_supabase()
     try:
@@ -659,6 +672,155 @@ def preparar_recibo(op_id_o_dict):
     }
 
 
+# ---------------------------------------------------------------------------
+# 6. GUARDADO CON CONFIRMACIÓN DE FECHA
+# ---------------------------------------------------------------------------
+# Cada guardar_* recibe la fecha elegida en el cartel y devuelve
+# (mensaje_ok, error, se_guardo_algo).
+
+def fmt_fecha(d):
+    return d.strftime("%d/%m/%Y")
+
+
+def ultimo_dia_mes_anterior(d=None):
+    d = d or ahora().date()
+    return (datetime(d.year, d.month, 1) - pd.Timedelta(days=1)).date()
+
+
+def guardar_gasto_general(fecha, monto, concepto, prorratea, socios):
+    movs = [mov("Egreso", "Gasto Real", SOCIEDAD, concepto, monto)]
+    if prorratea:
+        movs += [mov("Egreso", "Cuota Parte", v, f"Parte de: {concepto}", c) for v, c in prorratear(monto, socios)]
+    op = operacion(fecha.strftime("%Y-%m-%d"), "gasto_general", concepto, monto, caja=-1, prorratea=prorratea)
+    _, err = registrar_sin_mostrar(op, movs)
+    if err:
+        return None, err, False
+    detalle = f"prorrateado en {len(socios)} cuotas" if prorratea else "descontado de la caja, sin prorratear"
+    return f"✅ Gasto guardado con fecha {fmt_fecha(fecha)} ({detalle}).", None, True
+
+
+def guardar_cargo(fecha, socio, monto, concepto):
+    op = operacion(fecha.strftime("%Y-%m-%d"), "gasto_particular", concepto, monto, socio=socio)
+    _, err = registrar_sin_mostrar(op, [mov("Egreso", "Particular", socio, concepto, monto)])
+    if err:
+        return None, err, False
+    return f"✅ Cargo de ${monto:,.2f} a {socio} guardado con fecha {fmt_fecha(fecha)}.", None, True
+
+
+def guardar_cobro(fecha, socio, monto, concepto, medio):
+    op = operacion(fecha.strftime("%Y-%m-%d"), "cobro", concepto, monto, caja=1, socio=socio, medio_pago=medio)
+    res, err = registrar_sin_mostrar(op, [mov("Ingreso", "Particular", socio, concepto, monto)])
+    if err:
+        return None, err, False
+    if res and res.get("recibo_nro"):
+        preparar_recibo({**op, "recibo_nro": res["recibo_nro"]})
+    return f"✅ Cobro de ${monto:,.2f} a {socio} guardado con fecha {fmt_fecha(fecha)}.", None, True
+
+
+def guardar_lecturas(fecha, filas, precio):
+    """filas: lista de {'vecino', 'anterior', 'actual'}. Cada vecino es una operación."""
+    f = fecha.strftime("%Y-%m-%d")
+    barra = st.progress(0.0) if len(filas) > 1 else None
+    fallidas, total = [], 0.0
+    for i, r in enumerate(filas):
+        cons = r["actual"] - r["anterior"]
+        tot = round(cons * precio, 2)
+        concepto = f"Luz {cons}kw"
+        lectura = {"socio": r["vecino"], "lectura_ant": r["anterior"], "lectura_act": r["actual"],
+                   "consumo": cons, "precio_kwh": precio, "total": tot}
+        _, err = registrar_sin_mostrar(operacion(f, "luz", concepto, tot, socio=r["vecino"]),
+                                       [mov("Egreso", "Luz", r["vecino"], concepto, tot)], lectura)
+        if err:
+            fallidas.append(f"{r['vecino']}: {err}")
+        else:
+            total += tot
+        if barra:
+            barra.progress((i + 1) / len(filas))
+    guardadas = len(filas) - len(fallidas)
+    if fallidas:
+        # las guardadas quedan en la planilla como "consumo 0" y no se repiten
+        return None, (f"Se guardaron {guardadas} y fallaron {len(fallidas)}:\n\n- " + "\n- ".join(fallidas)), guardadas > 0
+    st.session_state["planilla_version"] = st.session_state.get("planilla_version", 0) + 1
+    for r in filas:
+        for k in (f"luz_ant_{r['vecino']}", f"luz_act_{r['vecino']}"):
+            st.session_state.pop(k, None)
+    que = "1 lectura de luz guardada" if guardadas == 1 else f"{guardadas} lecturas de luz guardadas"
+    return f"✅ {que} con fecha {fmt_fecha(fecha)} por ${total:,.2f}.", None, True
+
+
+def guardar_credito(fecha, acreedores, monto, detalle, socios):
+    movs = [mov("Egreso", "Gasto Interno", SOCIEDAD, f"Crédito Prorrateado: {detalle}", monto)]
+    movs += [mov("Egreso", "Cuota Parte", v, f"Gasto: {detalle}", c) for v, c in prorratear(monto, socios)]
+    movs += [mov("Ingreso", "Crédito Especial", a, f"Devolución: {detalle}", c) for a, c in prorratear(monto, acreedores)]
+    _, err = registrar_sin_mostrar(operacion(fecha.strftime("%Y-%m-%d"), "credito", detalle, monto, prorratea=True), movs)
+    if err:
+        return None, err, False
+    return f"✅ Crédito registrado con fecha {fmt_fecha(fecha)}.", None, True
+
+
+def guardar_gasto_grupo(fecha, deudores, monto, detalle):
+    movs = [mov("Egreso", "Gasto Real", SOCIEDAD, f"Adelanto: {detalle}", monto)]
+    movs += [mov("Egreso", "Particular", d, f"Cobro: {detalle}", c) for d, c in prorratear(monto, deudores)]
+    _, err = registrar_sin_mostrar(operacion(fecha.strftime("%Y-%m-%d"), "gasto_grupo", detalle, monto, caja=-1), movs)
+    if err:
+        return None, err, False
+    return f"✅ Gasto de grupo registrado con fecha {fmt_fecha(fecha)}.", None, True
+
+
+def descartar_pendiente():
+    st.session_state.pop("pendiente", None)
+
+
+@st.dialog("📅 Confirmar fecha", width="large", on_dismiss=descartar_pendiente)
+def dialogo_confirmar():
+    p = st.session_state.get("pendiente")
+    if not p:
+        st.rerun()
+    st.markdown(p["resumen"])
+    fecha = st.session_state.get("fecha_confirmacion", p["fecha"])
+    st.markdown(f"#### ¿Seguro querés cargarlo con fecha **{fmt_fecha(fecha)}**?")
+
+    def poner_fecha(d):
+        st.session_state["fecha_confirmacion"] = d
+
+    c1, c2, c3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    c1.date_input("Cambiá la fecha si hace falta:", format="DD/MM/YYYY", key="fecha_confirmacion")
+    ult = ultimo_dia_mes_anterior()
+    c2.button(f"Último día {ult.strftime('%m/%Y')}", on_click=poner_fecha, args=(ult,), width="stretch")
+    c3.button("Hoy", on_click=poner_fecha, args=(ahora().date(),), width="stretch")
+
+    if fecha > ahora().date():
+        st.warning("⚠️ Es una fecha futura.")
+    if LIMITE and fecha < LIMITE.date():
+        st.error(f"🔒 Los meses hasta {(LIMITE - pd.Timedelta(days=1)).strftime('%m/%Y')} están cerrados: "
+                 "elegí otra fecha o reabrí el mes en Configuración.")
+    if p.get("es_luz") and fecha != ult:
+        st.info(f"💡 Las lecturas de luz se suelen asentar el último día del mes ({fmt_fecha(ult)}).")
+
+    b1, b2 = st.columns([3, 1])
+    if b1.button(f"✅ Sí, guardar con fecha {fmt_fecha(fecha)}", type="primary", width="stretch"):
+        msg, err, algo = p["guardar"](fecha)
+        if not err:
+            st.session_state.pop("pendiente", None)
+            flash(msg)
+        st.error(err)
+        if algo:
+            # se guardó una parte: no se puede reintentar desde acá sin duplicar
+            st.session_state.pop("pendiente", None)
+            st.button("Cerrar", width="stretch")
+            st.stop()
+    if b2.button("Cancelar", width="stretch"):
+        st.session_state.pop("pendiente", None)
+        st.rerun()
+
+
+def pedir_confirmacion(resumen, fecha, guardar, es_luz=False):
+    """Deja la carga pendiente: el cartel de confirmación (con calendario) se abre
+    al final de la página y sigue abierto hasta que se confirme o se cancele."""
+    st.session_state["pendiente"] = {"resumen": resumen, "fecha": fecha, "guardar": guardar, "es_luz": es_luz}
+    st.session_state["fecha_confirmacion"] = fecha
+
+
 # --- MÓDULO 1: CARGA ---
 if menu == "1. 📝 Cargar Op.":
     st.header("Cargar Gastos o Ingresos")
@@ -681,7 +843,7 @@ if menu == "1. 📝 Cargar Op.":
 
     with st.form("form_carga", clear_on_submit=True):
         c1, c2 = st.columns(2)
-        fecha_op = c1.date_input("Fecha", ahora())
+        fecha_op = c1.date_input("Fecha", ahora(), format="DD/MM/YYYY")
         socio = None
         if destino != "General":
             socio = c2.selectbox("¿Quién paga?" if destino == "Cobro" else "Vecino", lista_nombres)
@@ -692,35 +854,26 @@ if menu == "1. 📝 Cargar Op.":
         medio = None
         if destino == "Cobro":
             medio = MEDIOS_PAGO[st.radio("Medio de pago", list(MEDIOS_PAGO), horizontal=True)]
-        enviado = st.form_submit_button("💾 CONFIRMAR Y GUARDAR")
+        enviado = st.form_submit_button("💾 GUARDAR")
 
     if enviado:
         concepto = concepto.strip()
-        hoy_str = fecha_op.strftime("%Y-%m-%d")
         if monto <= 0:
             st.error("❌ El monto tiene que ser mayor a cero.")
         elif not concepto:
             st.error("❌ Poné un concepto.")
         elif destino == "General":
-            movs = [mov("Egreso", "Gasto Real", SOCIEDAD, concepto, monto)]
-            if prorratea:
-                movs += [mov("Egreso", "Cuota Parte", v, f"Parte de: {concepto}", c)
-                         for v, c in prorratear(monto, lista_nombres)]
-            op = operacion(hoy_str, "gasto_general", concepto, monto, caja=-1, prorratea=prorratea)
-            if registrar(op, movs):
-                flash(f"✅ Gasto guardado y prorrateado en {len(lista_nombres)} cuotas." if prorratea
-                      else "✅ Gasto guardado. Se descontó de la caja, sin prorratear.")
+            detalle = f"prorrateado entre {len(lista_nombres)} socios" if prorratea else "sin prorratear"
+            pedir_confirmacion(f"**Gasto general:** {concepto} — **${monto:,.2f}** ({detalle})", fecha_op,
+                               partial(guardar_gasto_general, monto=monto, concepto=concepto,
+                                       prorratea=prorratea, socios=list(lista_nombres)))
         elif destino == "Particular":
-            op = operacion(hoy_str, "gasto_particular", concepto, monto, socio=socio)
-            if registrar(op, [mov("Egreso", "Particular", socio, concepto, monto)]):
-                flash(f"✅ Cargo de ${monto:,.2f} a {socio} guardado.")
+            pedir_confirmacion(f"**Cargo a {socio}:** {concepto} — **${monto:,.2f}**", fecha_op,
+                               partial(guardar_cargo, socio=socio, monto=monto, concepto=concepto))
         else:
-            op = operacion(hoy_str, "cobro", concepto, monto, caja=1, socio=socio, medio_pago=medio)
-            res = registrar(op, [mov("Ingreso", "Particular", socio, concepto, monto)])
-            if res:
-                if res.get("recibo_nro"):
-                    preparar_recibo({**op, "recibo_nro": res["recibo_nro"]})
-                flash(f"✅ Cobro de ${monto:,.2f} a {socio} guardado.")
+            medio_txt = next(k for k, v in MEDIOS_PAGO.items() if v == medio)
+            pedir_confirmacion(f"**Cobro de {socio}:** {concepto} — **${monto:,.2f}** ({medio_txt})", fecha_op,
+                               partial(guardar_cobro, socio=socio, monto=monto, concepto=concepto, medio=medio))
 
     mostrar_recibo_pendiente()
 
@@ -734,7 +887,8 @@ elif menu == "2. ⚡ Luz":
     with tab_planilla:
         st.caption("Completá la columna **Actual** de los medidores que leíste; las filas vacías se ignoran. "
                    "Abajo ves el consumo y el importe de cada uno antes de guardar.")
-        fecha_pl = st.date_input("Fecha de las lecturas", ahora(), key="fecha_planilla")
+        fecha_pl = st.date_input("Fecha de las lecturas", ultimo_dia_mes_anterior(), format="DD/MM/YYYY",
+                                 key="fecha_planilla", help="Por defecto, el último día del mes anterior.")
         base = armar_base_planilla(lista_nombres, cargar_lecturas())
         version = st.session_state.get("planilla_version", 0)
         editado = st.data_editor(
@@ -776,32 +930,14 @@ elif menu == "2. ⚡ Luz":
             total = a_guardar["A pagar"].sum() if not a_guardar.empty else 0
             if st.button(f"💾 Guardar {len(a_guardar)} lecturas (${total:,.2f})",
                          type="primary", disabled=a_guardar.empty):
-                hoy = fecha_pl.strftime("%Y-%m-%d")
-                barra = st.progress(0.0)
-                fallidas = []
-                for i, (_, r) in enumerate(a_guardar.iterrows()):
-                    cons, tot = int(r["Consumo"]), float(r["A pagar"])
-                    concepto = f"Luz {cons}kw"
-                    lectura = {"socio": r["Vecino"], "lectura_ant": int(r["Anterior"]), "lectura_act": int(r["Actual"]),
-                               "consumo": cons, "precio_kwh": PRECIO_KWH, "total": tot}
-                    _, err = registrar_sin_mostrar(
-                        operacion(hoy, "luz", concepto, tot, socio=r["Vecino"]),
-                        [mov("Egreso", "Luz", r["Vecino"], concepto, tot)], lectura)
-                    if err:
-                        fallidas.append(f"{r['Vecino']}: {err}")
-                    barra.progress((i + 1) / len(a_guardar))
-
-                guardadas = len(a_guardar) - len(fallidas)
-                if fallidas:
-                    # no se recarga la página para que se vean los errores; las que sí se
-                    # guardaron quedan como "consumo 0" en la planilla y no se repiten
-                    st.error(f"Se guardaron {guardadas} y fallaron {len(fallidas)}:\n\n- " + "\n- ".join(fallidas))
-                else:
-                    st.session_state["planilla_version"] = version + 1   # vacía la planilla
-                    flash(f"✅ {guardadas} lecturas de luz guardadas por ${total:,.2f} en total.")
+                filas = [{"vecino": r["Vecino"], "anterior": int(r["Anterior"]), "actual": int(r["Actual"])}
+                         for _, r in a_guardar.iterrows()]
+                pedir_confirmacion(f"**{len(filas)} lecturas de luz** por **${total:,.2f}** en total",
+                                   fecha_pl, partial(guardar_lecturas, filas=filas, precio=PRECIO_KWH), es_luz=True)
 
     with tab_uno:
-        fecha_luz = st.date_input("Fecha de Registro", ahora())
+        fecha_luz = st.date_input("Fecha de Registro", ultimo_dia_mes_anterior(), format="DD/MM/YYYY",
+                                  key="fecha_luz_uno", help="Por defecto, el último día del mes anterior.")
         socio = st.selectbox("Vecino", lista_nombres)
 
         ant_guardada, fecha_ultima = obtener_ultima_lectura(socio)
@@ -837,15 +973,10 @@ elif menu == "2. ⚡ Luz":
             elif not confirmar_repetida:
                 st.error("❌ Confirmá que querés cargar una segunda lectura este mes.")
             else:
-                hoy = fecha_luz.strftime("%Y-%m-%d")
-                concepto = f"Luz {cons}kw"
-                op = operacion(hoy, "luz", concepto, tot, socio=socio)
-                lectura = {"socio": socio, "lectura_ant": ant, "lectura_act": act,
-                           "consumo": cons, "precio_kwh": pr, "total": tot}
-                if registrar(op, [mov("Egreso", "Luz", socio, concepto, tot)], lectura):
-                    for k in (f"luz_ant_{socio}", f"luz_act_{socio}"):
-                        st.session_state.pop(k, None)
-                    flash(f"✅ Luz de {socio} cargada con fecha {hoy}: {cons} kWh, ${tot:,.2f}.")
+                pedir_confirmacion(
+                    f"**Luz de {socio}:** {ant} → {act} = {cons} kWh × ${pr:,.2f} = **${tot:,.2f}**", fecha_luz,
+                    partial(guardar_lecturas, filas=[{"vecino": socio, "anterior": int(ant), "actual": int(act)}],
+                            precio=pr), es_luz=True)
 
 # --- MÓDULO 3: INTERESES ---
 elif menu == "3. 📈 Cálculo Intereses":
@@ -946,7 +1077,7 @@ elif menu == "4. ⚖️ Movimientos Especiales":
         st.subheader("Crédito a Socios")
         st.caption("Un socio pagó algo de la sociedad con su plata: se divide entre todos y se le acredita a él. No mueve la caja.")
         with st.form("form_credito", clear_on_submit=True):
-            fecha_credito = st.date_input("Fecha del Crédito", ahora(), key="fc_cred")
+            fecha_credito = st.date_input("Fecha del Crédito", ahora(), key="fc_cred", format="DD/MM/YYYY")
             socios_acreedores = st.multiselect("¿A quiénes se acredita?", lista_nombres)
             monto_cred = st.number_input("Monto Crédito ($)", min_value=0.0, step=100.0)
             det_cred = st.text_input("Detalle Crédito")
@@ -961,21 +1092,17 @@ elif menu == "4. ⚖️ Movimientos Especiales":
             elif not det_cred:
                 st.error("❌ Poné un detalle.")
             else:
-                hoy = fecha_credito.strftime("%Y-%m-%d")
-                movs = [mov("Egreso", "Gasto Interno", SOCIEDAD, f"Crédito Prorrateado: {det_cred}", monto_cred)]
-                movs += [mov("Egreso", "Cuota Parte", v, f"Gasto: {det_cred}", c)
-                         for v, c in prorratear(monto_cred, lista_nombres)]
-                movs += [mov("Ingreso", "Crédito Especial", a, f"Devolución: {det_cred}", c)
-                         for a, c in prorratear(monto_cred, socios_acreedores)]
-                op = operacion(hoy, "credito", det_cred, monto_cred, prorratea=True)
-                if registrar(op, movs):
-                    flash("✅ Crédito registrado correctamente.")
+                pedir_confirmacion(
+                    f"**Crédito:** {det_cred} — **${monto_cred:,.2f}**, prorrateado entre todos y acreditado a "
+                    f"{', '.join(socios_acreedores)}", fecha_credito,
+                    partial(guardar_credito, acreedores=list(socios_acreedores), monto=monto_cred,
+                            detalle=det_cred, socios=list(lista_nombres)))
 
     with tab2:
         st.subheader("Gastos de Grupo")
         st.caption("La sociedad paga algo que corresponde sólo a algunos vecinos: sale de la caja y se les cobra a ellos.")
         with st.form("form_grupo", clear_on_submit=True):
-            fecha_grupo = st.date_input("Fecha del Gasto", ahora(), key="fc_gasto")
+            fecha_grupo = st.date_input("Fecha del Gasto", ahora(), key="fc_gasto", format="DD/MM/YYYY")
             socios_deudores = st.multiselect("¿A quiénes se cobra?", lista_nombres)
             monto_gasto = st.number_input("Monto Gasto ($)", min_value=0.0, step=100.0)
             det_gasto = st.text_input("Detalle Gasto")
@@ -990,13 +1117,10 @@ elif menu == "4. ⚖️ Movimientos Especiales":
             elif not det_gasto:
                 st.error("❌ Poné un detalle.")
             else:
-                hoy = fecha_grupo.strftime("%Y-%m-%d")
-                movs = [mov("Egreso", "Gasto Real", SOCIEDAD, f"Adelanto: {det_gasto}", monto_gasto)]
-                movs += [mov("Egreso", "Particular", d, f"Cobro: {det_gasto}", c)
-                         for d, c in prorratear(monto_gasto, socios_deudores)]
-                op = operacion(hoy, "gasto_grupo", det_gasto, monto_gasto, caja=-1)
-                if registrar(op, movs):
-                    flash("✅ Cobro registrado correctamente.")
+                pedir_confirmacion(
+                    f"**Gasto de grupo:** {det_gasto} — **${monto_gasto:,.2f}**, cobrado a {', '.join(socios_deudores)}",
+                    fecha_grupo, partial(guardar_gasto_grupo, deudores=list(socios_deudores),
+                                         monto=monto_gasto, detalle=det_gasto))
 
 # --- MÓDULO 5: CUENTAS ---
 elif menu == "5. 🔍 Cuentas":
@@ -1188,6 +1312,17 @@ elif menu == "9. 🛠️ Corregir/Anular":
                     preparar_recibo(op_sel)
                 mostrar_recibo_pendiente()
 
+            with st.expander("📅 Cambiar la fecha de esta operación"):
+                st.caption("Mueve la operación con todos sus movimientos (y la lectura, si es luz) a otra fecha. "
+                           "No se puede mover desde ni hacia un mes cerrado.")
+                nueva = st.date_input("Nueva fecha", op_sel["Fecha"].date(), format="DD/MM/YYYY",
+                                      key=f"nueva_fecha_{op_sel['id']}")
+                if st.button("Cambiar fecha", key=f"btn_fecha_{op_sel['id']}"):
+                    if nueva == op_sel["Fecha"].date():
+                        st.info("Es la misma fecha que ya tiene.")
+                    elif cambiar_fecha_operacion(op_sel["id"], nueva):
+                        flash(f"✅ Operación #{op_sel['id']} movida al {fmt_fecha(nueva)}.")
+
             c1, c2 = st.columns(2)
             with c1:
                 st.subheader("↩️ Anular (recomendado)")
@@ -1208,3 +1343,8 @@ elif menu == "9. 🛠️ Corregir/Anular":
                         st.error("❌ Tenés que escribir BORRAR para confirmar.")
                     elif eliminar_operacion(op_sel["id"]):
                         flash(f"✅ Operación #{op_sel['id']} borrada definitivamente.")
+
+
+# --- Cartel de confirmación de fecha (si hay una carga pendiente) ---
+if st.session_state.get("pendiente"):
+    dialogo_confirmar()
