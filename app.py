@@ -32,6 +32,8 @@ TIPOS_OP = {
     "anulacion": "Anulación",
     "otro": "Otro",
 }
+NOMBRES_MES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio",
+               "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
 MEDIOS_PAGO = {"Efectivo": "efectivo", "Transferencia": "transferencia", "Otro": "otro"}
 
 
@@ -771,6 +773,15 @@ def descartar_pendiente():
     st.session_state.pop("pendiente", None)
 
 
+def guardar_intereses(fecha, movs, total, concepto):
+    op = operacion(fecha.strftime("%Y-%m-%d"), "interes", concepto, total)
+    _, err = registrar_sin_mostrar(op, movs)
+    if err:
+        return None, err, False
+    st.session_state.pop("calculo_intereses", None)
+    return f"✅ Intereses de {len(movs)} vecinos guardados con fecha {fmt_fecha(fecha)} (${total:,.2f}).", None, True
+
+
 @st.dialog("📅 Confirmar fecha", width="large", on_dismiss=descartar_pendiente)
 def dialogo_confirmar():
     p = st.session_state.get("pendiente")
@@ -1005,68 +1016,70 @@ elif menu == "3. 📈 Cálculo Intereses":
         permitir_repetir = st.checkbox("Entiendo, quiero aplicar intereses otra vez este mes")
 
     st.markdown("---")
-    st.subheader("⚙️ Parámetros del Cálculo")
-    st.info("Elegí hasta qué fecha un gasto se considera 'Viejo' (vencido). Para un cierre normal, suele ser el 1ro del mes que estás cobrando.")
-    fecha_corte_interes = st.date_input("Fecha de corte para considerar deuda:", datetime(hoy_dt.year, hoy_dt.month, 1))
+    # Mes de expensas que se está cobrando (por defecto, el mes anterior al actual).
+    # La deuda vencida es la que quedó del mes ANTERIOR a ese.
+    meses = []
+    d = datetime(hoy_dt.year, hoy_dt.month, 1)
+    for _ in range(12):
+        d = (d - pd.Timedelta(days=1)).replace(day=1)
+        meses.append(d)
+    mes_cobro = st.selectbox(
+        "Mes de expensas que estás cobrando", meses, index=0,
+        format_func=lambda x: f"{NOMBRES_MES[x.month - 1]} {x.year}",
+    )
+    corte = mes_cobro                                   # 1° del mes que se cobra
+    ultimo_vencido = (corte - pd.Timedelta(days=1)).date()
+    mes_vencido = f"{NOMBRES_MES[ultimo_vencido.month - 1]} {ultimo_vencido.year}"
 
-    if 'filas_intereses' not in st.session_state:
-        st.session_state.filas_intereses = []
-
-    st.markdown(f"""
-    **Criterio de Cálculo Justo:**
-    1. Se suma la deuda de todos los gastos generados **ANTES del {fecha_corte_interes.strftime('%d/%m/%Y')}**.
-    2. Se le descuentan **TODOS los pagos o créditos** que el vecino haya hecho hasta hoy.
-    3. *No se cobran intereses sobre los gastos posteriores* a la fecha de corte.
-    """)
-    etiqueta_ajuste = (f"Ajuste Mora corte {fecha_corte_interes.strftime('%d/%m/%Y')} "
+    st.info(
+        f"Se cobra interés sobre lo que cada vecino quedó debiendo de **{mes_vencido} y antes** "
+        f"(cargos hasta el {fmt_fecha(ultimo_vencido)}, intereses anteriores incluidos), "
+        f"descontando **todos los pagos hechos hasta hoy**. Los cargos de "
+        f"{NOMBRES_MES[corte.month - 1].lower()} no generan interés todavía. "
+        f"El recargo se carga con fecha de hoy ({fmt_fecha(hoy_dt.date())})."
+    )
+    etiqueta_ajuste = (f"Ajuste Mora deuda al {fmt_fecha(ultimo_vencido)} "
                        f"(Inflación {INFLACION_MENSUAL}% + Punitorio {PUNITORIO * 100:.0f}%)")
 
-    if st.button("🔍 1. Calcular sobre Saldos Vencidos"):
-        movs_temp = []
-        st.session_state.filas_intereses = []
-        st.write("---")
-        st.subheader("Resultados del Cálculo:")
+    calc = st.session_state.get("calculo_intereses")
+    if calc and calc["corte"] != corte:
+        calc = None   # cambiaron el mes: el cálculo anterior ya no vale
 
+    if st.button("🔍 1. Calcular intereses"):
+        filas = []
         for v in lista_nombres:
             m = df[df["Socio"] == v] if not df.empty else df
             if m.empty:
                 continue
-            ingresos_totales = m[m["Tipo"] == "Ingreso"]["Monto"].sum()
-            egresos_viejos = m[(m["Tipo"] == "Egreso") & (m["Fecha"] < pd.to_datetime(fecha_corte_interes))]["Monto"].sum()
-            saldo_base_interes = ingresos_totales - egresos_viejos
+            pagos = m[m["Tipo"] == "Ingreso"]["Monto"].sum()
+            cargos_vencidos = m[(m["Tipo"] == "Egreso") & (m["Fecha"] < pd.Timestamp(corte))]["Monto"].sum()
+            saldo = pagos - cargos_vencidos
+            if saldo < UMBRAL_DEUDA:
+                deuda = abs(saldo)
+                inf = deuda * (INFLACION_MENSUAL / 100)
+                pun = (deuda + inf) * PUNITORIO
+                filas.append({"Vecino": v, "Deuda vencida": round(deuda, 2), "Inflación": round(inf, 2),
+                              "Punitorio": round(pun, 2), "Recargo": round(inf + pun, 2)})
+        calc = {"corte": corte, "filas": filas}
+        st.session_state["calculo_intereses"] = calc
 
-            if saldo_base_interes < UMBRAL_DEUDA:
-                deuda_vencida = abs(saldo_base_interes)
-                monto_inf = deuda_vencida * (INFLACION_MENSUAL / 100)
-                monto_pun = (deuda_vencida + monto_inf) * PUNITORIO
-                total_recargo = round(monto_inf + monto_pun, 2)
-
-                st.error(f"👤 **{v}**")
-                st.write(f"- Deuda Vencida a penalizar: ${deuda_vencida:,.2f}")
-                st.write(f"- Inflación ({INFLACION_MENSUAL}%): +${monto_inf:,.2f}")
-                st.write(f"- Punitorio ({PUNITORIO * 100:.0f}% s/actualizado): +${monto_pun:,.2f}")
-                st.write(f"- **TOTAL A AGREGAR: ${total_recargo:,.2f}**")
-                movs_temp.append(mov("Egreso", "Financiero", v, etiqueta_ajuste, total_recargo))
-                st.divider()
-
-        if movs_temp:
-            st.session_state.filas_intereses = movs_temp
-            st.success("✅ Cálculo realizado. Revisá arriba y confirmá abajo.")
+    if calc is not None:
+        if not calc["filas"]:
+            st.success(f"👏 Ningún vecino tiene deuda vencida de {mes_vencido} o antes.")
         else:
-            st.info("👏 Ningún vecino registra deuda vencida según la fecha de corte.")
-
-    if st.session_state.filas_intereses:
-        st.write("---")
-        movs = st.session_state.filas_intereses
-        total = sum(m["monto"] for m in movs)
-        st.warning(f"Se van a cargar intereses a {len(movs)} vecinos por ${total:,.2f} en total.")
-
-        if st.button("🔥 2. CONFIRMAR Y GUARDAR INTERESES", disabled=not permitir_repetir):
-            st.session_state.filas_intereses = []   # un doble clic no duplica
-            op = operacion(hoy_dt.strftime("%Y-%m-%d"), "interes", movs[0]["concepto"], total)
-            if registrar(op, movs):
-                st.balloons()
-                flash("✅ Intereses guardados correctamente en las Cuentas Corrientes.")
+            tabla = pd.DataFrame(calc["filas"])
+            total = round(tabla["Recargo"].sum(), 2)
+            st.subheader(f"Resultado: {len(tabla)} vecinos con deuda vencida")
+            st.dataframe(tabla, hide_index=True, width="stretch",
+                         column_config={c: st.column_config.NumberColumn(format="$%.2f")
+                                        for c in ("Deuda vencida", "Inflación", "Punitorio", "Recargo")})
+            st.warning(f"Se van a cargar intereses a {len(tabla)} vecinos por **${total:,.2f}** en total.")
+            if st.button("🔥 2. Guardar intereses", type="primary", disabled=not permitir_repetir):
+                movs = [mov("Egreso", "Financiero", f["Vecino"], etiqueta_ajuste, f["Recargo"]) for f in calc["filas"]]
+                pedir_confirmacion(
+                    f"**Intereses** a {len(movs)} vecinos por **${total:,.2f}** "
+                    f"(deuda vencida al {fmt_fecha(ultimo_vencido)})",
+                    hoy_dt.date(), partial(guardar_intereses, movs=movs, total=total, concepto=etiqueta_ajuste))
 
 # --- MÓDULO 4: ESPECIALES ---
 elif menu == "4. ⚖️ Movimientos Especiales":
